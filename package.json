@@ -1,0 +1,26 @@
+﻿{
+    "name":  "co-tuong-platform",
+    "version":  "1.0.0",
+    "private":  true,
+    "type":  "module",
+    "scripts":  {
+                    "start":  "node server/src/index.js",
+                    "dev":  "node --watch server/src/index.js",
+                    "check":  "node --check server/src/index.js",
+                    "test:e2e":  "node scripts/test-e2e.js",
+                    "test:outlook":  "node scripts/test-outlook.js"
+                },
+    "engines":  {
+                    "node":  "\u003e=20"
+                },
+    "dependencies":  {
+                         "cors":  "^2.8.5",
+                         "express":  "^4.21.2",
+                         "nodemailer":  "^8.0.3",
+                         "pg":  "^8.16.3",
+                         "redis":  "^5.8.2",
+                         "socket.io":  "^4.8.1",
+                         "socket.io-client":  "^4.8.1"
+                     }
+}
+

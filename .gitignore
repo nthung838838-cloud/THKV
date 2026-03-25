@@ -1,0 +1,10 @@
+node_modules/
+.env
+.vercel
+
+*.log
+*.out
+*.err
+backend*.log
+server*.log
+frontend*.log

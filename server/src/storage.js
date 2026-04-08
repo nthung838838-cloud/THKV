@@ -88,6 +88,14 @@ export async function createStorage(config) {
     await pg.query(`alter table users add column if not exists ban_reason text default ''`);
     await pg.query(`alter table users add column if not exists blocked_user_ids jsonb default '[]'::jsonb`);
     await pg.query(`alter table users add column if not exists muted_user_ids jsonb default '[]'::jsonb`);
+    // Placement matches & seasonal columns
+    await pg.query(`alter table users add column if not exists placement_matches_played integer default 0`);
+    await pg.query(`alter table users add column if not exists is_placement_active boolean default true`);
+    await pg.query(`alter table users add column if not exists seasonal_elo_start integer default 1000`);
+    await pg.query(`alter table users add column if not exists last_active_at timestamptz default now()`);
+    await pg.query(`alter table users add column if not exists matchmaking_stats jsonb default '{"totalQueueTime":0,"queueCount":0,"avgQueueTime":0,"matchesFound":0,"noMatchCount":0}'::jsonb`);
+    await pg.query(`alter table users add column if not exists smurf_score numeric default 0`);
+    await pg.query(`alter table users add column if not exists season_id text default 'season_1'`);
     await pg.query(`create unique index if not exists users_email_unique on users(email) where email is not null`);
     await pg.query(`create unique index if not exists users_phone_unique on users(phone) where phone is not null`);
     await pg.query(`
@@ -232,8 +240,8 @@ export async function createStorage(config) {
     async createUser(user) {
       if (pg) {
         await pg.query(
-          `insert into users (user_id, username, password, elo, rank, coins, selected_skin_id, owned_skins, stats, email, phone, auth_provider, role, is_banned, ban_reason, blocked_user_ids, muted_user_ids)
-           values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb)`,
+          `insert into users (user_id, username, password, elo, rank, coins, selected_skin_id, owned_skins, stats, email, phone, auth_provider, role, is_banned, ban_reason, blocked_user_ids, muted_user_ids, placement_matches_played, is_placement_active, seasonal_elo_start, last_active_at, matchmaking_stats, smurf_score, season_id)
+           values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20,$21,$22::jsonb,$23,$24)`,
           [
             user.userId,
             user.username,
@@ -251,7 +259,14 @@ export async function createStorage(config) {
             Boolean(user.isBanned),
             user.banReason || "",
             JSON.stringify(user.blockedUserIds || []),
-            JSON.stringify(user.mutedUserIds || [])
+            JSON.stringify(user.mutedUserIds || []),
+            user.placementMatchesPlayed ?? 0,
+            user.isPlacementActive ?? true,
+            user.seasonalEloStart ?? 1000,
+            user.lastActiveAt || new Date().toISOString(),
+            JSON.stringify(user.matchmakingStats || { totalQueueTime: 0, queueCount: 0, avgQueueTime: 0, matchesFound: 0, noMatchCount: 0 }),
+            user.smurfScore ?? 0,
+            user.seasonId || 'season_1'
           ]
         );
         return;
@@ -263,7 +278,8 @@ export async function createStorage(config) {
         await pg.query(
           `update users
            set password = $2, elo = $3, rank = $4, coins = $5, selected_skin_id = $6, owned_skins = $7::jsonb, stats = $8::jsonb,
-               email = $9, phone = $10, auth_provider = $11, role = $12, is_banned = $13, ban_reason = $14, blocked_user_ids = $15::jsonb, muted_user_ids = $16::jsonb
+               email = $9, phone = $10, auth_provider = $11, role = $12, is_banned = $13, ban_reason = $14, blocked_user_ids = $15::jsonb, muted_user_ids = $16::jsonb,
+               placement_matches_played = $17, is_placement_active = $18, seasonal_elo_start = $19, last_active_at = $20, matchmaking_stats = $21::jsonb, smurf_score = $22, season_id = $23
            where user_id = $1`,
           [
             user.userId,
@@ -281,7 +297,14 @@ export async function createStorage(config) {
             Boolean(user.isBanned),
             user.banReason || "",
             JSON.stringify(user.blockedUserIds || []),
-            JSON.stringify(user.mutedUserIds || [])
+            JSON.stringify(user.mutedUserIds || []),
+            user.placementMatchesPlayed ?? 0,
+            user.isPlacementActive ?? true,
+            user.seasonalEloStart ?? 1000,
+            user.lastActiveAt || new Date().toISOString(),
+            JSON.stringify(user.matchmakingStats || { totalQueueTime: 0, queueCount: 0, avgQueueTime: 0, matchesFound: 0, noMatchCount: 0 }),
+            user.smurfScore ?? 0,
+            user.seasonId || 'season_1'
           ]
         );
         return;
@@ -688,25 +711,45 @@ export async function createStorage(config) {
       }
       return memory.matches.find((match) => match.matchId === matchId) || null;
     },
-    async getLeaderboard(limit = 20) {
+    async getLeaderboard(limit = 20, seasonId = null) {
       if (pg) {
-        const result = await pg.query(
-          `select user_id, username, elo, rank, coins, stats from users order by elo desc, username asc limit $1`,
-          [limit]
-        );
+        const seasonFilter = seasonId ? 'where season_id = $2' : '';
+        const query = `
+          select 
+            user_id, username, elo, rank, coins, stats, 
+            placement_matches_played, is_placement_active, seasonal_elo_start,
+            placement_matches_played as placement_matches_played,
+            row_number() over (order by elo desc, username asc) as rank_position,
+            percentile_rank() over (order by elo asc) as percentile
+          from users 
+          ${seasonFilter}
+          order by elo desc, username asc 
+          limit $1
+        `;
+        const params = seasonId ? [limit, seasonId] : [limit];
+        const result = await pg.query(query, params);
         return result.rows.map((row) => ({
           userId: row.user_id,
           username: row.username,
           elo: row.elo,
           rank: row.rank,
           coins: row.coins,
-          stats: typeof row.stats === "object" ? row.stats : JSON.parse(row.stats)
+          stats: typeof row.stats === "object" ? row.stats : JSON.parse(row.stats),
+          placementMatchesPlayed: row.placement_matches_played ?? 0,
+          isPlacementActive: row.is_placement_active ?? true,
+          rankPosition: parseInt(row.rank_position) || 0,
+          percentile: parseFloat(row.percentile) || 0
         }));
       }
-      return [...memory.users.values()]
+      const users = [...memory.users.values()].filter(u => !seasonId || u.seasonId === seasonId);
+      return users
         .sort((a, b) => b.elo - a.elo || a.username.localeCompare(b.username))
         .slice(0, limit)
-        .map(summarizeProfile);
+        .map((user, index, arr) => ({
+          ...summarizeProfile(user),
+          rankPosition: index + 1,
+          percentile: (index / Math.max(1, arr.length - 1)).toFixed(4)
+        }));
     },
     async listMatchesByUser(userId, limit = 20) {
       const matches = await this.listRecentMatches(Math.max(limit * 3, limit));
@@ -888,16 +931,33 @@ function secondsUntil(exp) {
 
 function computeEloSummary(redUser, blackUser, winnerColor, isBotMatch) {
   if (!redUser || !blackUser || isBotMatch) {
-    return { red: 0, black: 0 };
+    return { 
+      red: 0, 
+      black: 0,
+      redNewElo: redUser?.elo || 0,
+      blackNewElo: blackUser?.elo || 0,
+      redNewRank: redUser?.rank || '',
+      blackNewRank: blackUser?.rank || ''
+    };
   }
 
   const expectedRed = 1 / (1 + 10 ** ((blackUser.elo - redUser.elo) / 400));
   const actualRed = winnerColor === "red" ? 1 : winnerColor === "black" ? 0 : 0.5;
   const actualBlack = 1 - actualRed;
   const k = 24;
+  
+  const redChange = Math.round(k * (actualRed - expectedRed));
+  const blackChange = Math.round(k * (actualBlack - (1 - expectedRed)));
+  const redNewElo = redUser.elo + redChange;
+  const blackNewElo = blackUser.elo + blackChange;
+  
   return {
-    red: Math.round(k * (actualRed - expectedRed)),
-    black: Math.round(k * (actualBlack - (1 - expectedRed)))
+    red: redChange,
+    black: blackChange,
+    redNewElo,
+    blackNewElo,
+    redNewRank: getRankName(redNewElo),
+    blackNewRank: getRankName(blackNewElo)
   };
 }
 
@@ -954,7 +1014,15 @@ function normalizeUser(row) {
     isBanned: Boolean(row.is_banned),
     banReason: row.ban_reason || "",
     blockedUserIds: Array.isArray(row.blocked_user_ids) ? row.blocked_user_ids : JSON.parse(row.blocked_user_ids || "[]"),
-    mutedUserIds: Array.isArray(row.muted_user_ids) ? row.muted_user_ids : JSON.parse(row.muted_user_ids || "[]")
+    mutedUserIds: Array.isArray(row.muted_user_ids) ? row.muted_user_ids : JSON.parse(row.muted_user_ids || "[]"),
+    // Placement matches & seasonal fields
+    placementMatchesPlayed: row.placement_matches_played ?? 0,
+    isPlacementActive: row.is_placement_active ?? true,
+    seasonalEloStart: row.seasonal_elo_start ?? 1000,
+    lastActiveAt: row.last_active_at || row.created_at || new Date().toISOString(),
+    matchmakingStats: typeof row.matchmaking_stats === "object" ? row.matchmaking_stats : JSON.parse(row.matchmaking_stats || "{}"),
+    smurfScore: row.smurf_score ?? 0,
+    seasonId: row.season_id || 'season_1'
   };
 }
 
@@ -1078,7 +1146,198 @@ function buildMatchSummary(room, redPlayer, blackPlayer) {
   }
 }
 
+function getRankProgress(elo) {
+  const ranks = [
+    { name: 'Bronze', min: 0, max: 1100 },
+    { name: 'Silver', min: 1100, max: 1250 },
+    { name: 'Gold', min: 1250, max: 1450 },
+    { name: 'Diamond', min: 1450, max: 1700 },
+    { name: 'Master', min: 1700, max: 3000 }
+  ];
+  
+  const currentRank = ranks.find(r => elo >= r.min && elo < r.max) || ranks[ranks.length - 1];
+  const progress = (elo - currentRank.min) / (currentRank.max - currentRank.min);
+  const nextRank = ranks[ranks.indexOf(currentRank) + 1];
+  
+  return {
+    currentRank: currentRank.name,
+    progress: Math.min(1, Math.max(0, progress)),
+    eloNeededForNext: nextRank ? nextRank.min - elo : 0,
+    nextRank: nextRank?.name || null
+  };
+}
 
+/**
+ * Calculate ELO decay for inactive players
+ * @param {number} elo - Current ELO
+ * @param {number} daysInactive - Days since last active
+ * @returns {object} - { decayAmount, newElo, shouldDecay }
+ */
+function calculateEloDecay(elo, daysInactive) {
+  const DECAY_THRESHOLD_DAYS = 30;
+  const DECAY_PER_WEEK = 50; // ELO points lost per week after threshold
+  
+  if (daysInactive <= DECAY_THRESHOLD_DAYS) {
+    return { decayAmount: 0, newElo: elo, shouldDecay: false };
+  }
+  
+  const weeksInactive = Math.floor((daysInactive - DECAY_THRESHOLD_DAYS) / 7);
+  const decayAmount = Math.min(weeksInactive * DECAY_PER_WEEK, elo - 100); // Don't go below 100
+  const newElo = Math.max(100, elo - decayAmount);
+  
+  return { decayAmount, newElo, shouldDecay: true };
+}
+
+/**
+ * Detect potential smurf accounts based on performance metrics
+ * @param {object} user - User object with stats
+ * @param {number} avgOpponentElo - Average ELO of opponents faced
+ * @returns {object} - { smurfScore, isPotentialSmurf, reasons }
+ */
+function detectSmurf(user, avgOpponentElo) {
+  const stats = user.stats || { wins: 0, losses: 0, draws: 0 };
+  const totalGames = stats.wins + stats.losses + stats.draws;
+  
+  if (totalGames < 5) {
+    return { smurfScore: 0, isPotentialSmurf: false, reasons: [] };
+  }
+  
+  const winRate = stats.wins / totalGames;
+  const eloDifference = avgOpponentElo - user.elo;
+  let smurfScore = 0;
+  const reasons = [];
+  
+  // High win rate against higher ELO opponents
+  if (winRate > 0.8 && eloDifference > 100) {
+    smurfScore += 40;
+    reasons.push('Win rate >80% against higher ELO opponents');
+  }
+  
+  // Rapid ELO gain
+  if (user.placementMatchesPlayed && user.placementMatchesPlayed < 5 && winRate > 0.7) {
+    smurfScore += 30;
+    reasons.push('High win rate during placement matches');
+  }
+  
+  // New account with high performance
+  if (totalGames < 20 && winRate > 0.75) {
+    smurfScore += 25;
+    reasons.push('New account with >75% win rate');
+  }
+  
+  // Dominating lower rank opponents
+  if (eloDifference < -200 && winRate > 0.9) {
+    smurfScore += 35;
+    reasons.push('Dominating much lower ELO opponents');
+  }
+  
+  return {
+    smurfScore: Math.min(100, smurfScore),
+    isPotentialSmurf: smurfScore >= 60,
+    reasons
+  };
+}
+
+/**
+ * Get matchmaking statistics for a user
+ * @param {object} user - User object
+ * @returns {object} - Matchmaking stats
+ */
+function getMatchmakingStats(user) {
+  const defaultStats = {
+    totalQueueTime: 0,
+    queueCount: 0,
+    avgQueueTime: 0,
+    matchesFound: 0,
+    noMatchCount: 0
+  };
+  
+  const stats = user.matchmakingStats || defaultStats;
+  return {
+    ...defaultStats,
+    ...stats,
+    avgQueueTime: stats.queueCount > 0 ? Math.round(stats.totalQueueTime / stats.queueCount) : 0
+  };
+}
+
+/**
+ * Update matchmaking stats after a queue attempt
+ * @param {object} currentStats - Current matchmaking stats
+ * @param {number} queueTimeMs - Time spent in queue (ms)
+ * @param {boolean} foundMatch - Whether a match was found
+ * @returns {object} - Updated stats
+ */
+function updateMatchmakingStats(currentStats, queueTimeMs, foundMatch) {
+  const stats = { ...currentStats };
+  stats.totalQueueTime += queueTimeMs;
+  stats.queueCount += 1;
+  
+  if (foundMatch) {
+    stats.matchesFound += 1;
+  } else {
+    stats.noMatchCount += 1;
+  }
+  
+  stats.avgQueueTime = stats.queueCount > 0 
+    ? Math.round(stats.totalQueueTime / stats.queueCount) 
+    : 0;
+  
+  return stats;
+}
+
+/**
+ * Record a placement match result
+ * @param {object} user - User object
+ * @param {boolean} didWin - Whether the user won
+ * @returns {object} - Updated placement info
+ */
+function recordPlacementMatch(user, didWin) {
+  const placementMatchesPlayed = (user.placementMatchesPlayed || 0) + 1;
+  const isPlacementActive = placementMatchesPlayed < 5;
+  
+  // Placement matches use modified ELO calculation
+  const placementBonus = didWin ? 20 : 0; // Bonus ELO for wins during placement
+  
+  return {
+    placementMatchesPlayed,
+    isPlacementActive,
+    placementBonus
+  };
+}
+
+/**
+ * Perform seasonal ELO reset (soft reset)
+ * @param {number} currentElo - Current ELO
+ * @param {string} seasonId - New season ID
+ * @returns {object} - { newElo, seasonalEloStart, seasonId }
+ */
+function performSeasonalReset(currentElo, seasonId) {
+  const RESET_FACTOR = 0.5; // Reset to midpoint between 1000 and current ELO
+  const MIN_ELO = 1000;
+  const MAX_RESET_ELO = 1700; // Cap reset ELO for Master tier players
+  
+  const adjustedElo = Math.min(currentElo, MAX_RESET_ELO);
+  const newElo = Math.round(MIN_ELO + (adjustedElo - MIN_ELO) * RESET_FACTOR);
+  
+  return {
+    newElo,
+    seasonalEloStart: newElo,
+    seasonId,
+    previousSeasonElo: currentElo
+  };
+}
+
+// Export utility functions for use in other modules
+export {
+  calculateEloDecay,
+  detectSmurf,
+  getMatchmakingStats,
+  updateMatchmakingStats,
+  recordPlacementMatch,
+  performSeasonalReset,
+  getRankProgress,
+  computeEloSummary
+};
 
 
 

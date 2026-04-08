@@ -218,8 +218,160 @@ export async function createHttpApp(config, storage) {
 
   app.get("/api/leaderboard", async (req, res) => {
     const limit = clampLimit(req.query?.limit, 20, 100);
-    const leaderboard = await storage.getLeaderboard(limit);
+    const seasonId = req.query?.season || null;
+    const leaderboard = await storage.getLeaderboard(limit, seasonId);
     res.json({ success: true, data: leaderboard });
+  });
+
+  app.get("/api/matchmaking-stats/:userId", async (req, res) => {
+    const user = await storage.getUserById(String(req.params.userId || "").trim());
+    if (!user) {
+      res.status(404).json(errorPayload("USER_NOT_FOUND", "Khong tim thay nguoi choi"));
+      return;
+    }
+
+    const matchmakingStats = getMatchmakingStats(user);
+    const smurfAnalysis = detectSmurf(user, user.elo); // Simplified: using own ELO as avg opponent
+    
+    res.json({
+      success: true,
+      data: {
+        userId: user.userId,
+        username: user.username,
+        matchmakingStats,
+        smurfAnalysis,
+        placementInfo: {
+          placementMatchesPlayed: user.placementMatchesPlayed || 0,
+          isPlacementActive: user.isPlacementActive ?? true,
+          matchesRemaining: Math.max(0, 5 - (user.placementMatchesPlayed || 0))
+        }
+      }
+    });
+  });
+
+  app.post("/api/admin/apply-elo-decay", async (req, res) => {
+    // Admin endpoint to apply ELO decay for inactive players
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json(errorPayload("UNAUTHORIZED", "Yeu cau xac thuc"));
+      return;
+    }
+    
+    const token = authHeader.split(' ')[1];
+    const userId = await storage.getUserIdByToken(token);
+    if (!userId) {
+      res.status(401).json(errorPayload("UNAUTHORIZED", "Token khong hop le"));
+      return;
+    }
+    
+    const adminUser = await storage.getUserById(userId);
+    if (!adminUser || adminUser.role !== 'admin') {
+      res.status(403).json(errorPayload("FORBIDDEN", "Khong co quyen truy cap"));
+      return;
+    }
+
+    const now = new Date();
+    const users = pg 
+      ? (await pg.query("select * from users where last_active_at < now() - interval '30 days'")).rows
+      : [...memory.users.values()].filter(u => {
+          const lastActive = new Date(u.lastActiveAt || now);
+          const daysInactive = (now - lastActive) / (1000 * 60 * 60 * 24);
+          return daysInactive > 30;
+        });
+
+    const decayResults = [];
+    for (const userRow of users) {
+      const user = pg ? normalizeUser(userRow) : userRow;
+      const lastActive = new Date(user.lastActiveAt || now);
+      const daysInactive = Math.floor((now - lastActive) / (1000 * 60 * 60 * 24));
+      
+      const decayResult = calculateEloDecay(user.elo, daysInactive);
+      if (decayResult.shouldDecay) {
+        user.elo = decayResult.newElo;
+        user.rank = getRankName(user.elo);
+        await storage.updateUser(user);
+        decayResults.push({
+          userId: user.userId,
+          username: user.username,
+          previousElo: userRow.elo || user.seasonalEloStart,
+          newElo: decayResult.newElo,
+          decayAmount: decayResult.decayAmount,
+          daysInactive
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      data: {
+        processedCount: users.length,
+        decayedCount: decayResults.length,
+        results: decayResults.slice(0, 50) // Limit response size
+      }
+    });
+  });
+
+  app.post("/api/admin/seasonal-reset", async (req, res) => {
+    // Admin endpoint to perform seasonal ELO reset
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json(errorPayload("UNAUTHORIZED", "Yeu cau xac thuc"));
+      return;
+    }
+    
+    const token = authHeader.split(' ')[1];
+    const userId = await storage.getUserIdByToken(token);
+    if (!userId) {
+      res.status(401).json(errorPayload("UNAUTHORIZED", "Token khong hop le"));
+      return;
+    }
+    
+    const adminUser = await storage.getUserById(userId);
+    if (!adminUser || adminUser.role !== 'admin') {
+      res.status(403).json(errorPayload("FORBIDDEN", "Khong co quyen truy cap"));
+      return;
+    }
+
+    const { seasonId } = req.body;
+    if (!seasonId) {
+      res.status(400).json(errorPayload("BAD_REQUEST", "Thieu season_id"));
+      return;
+    }
+
+    const users = pg 
+      ? (await pg.query("select * from users")).rows
+      : [...memory.users.values()];
+
+    const resetResults = [];
+    for (const userRow of users) {
+      const user = pg ? normalizeUser(userRow) : userRow;
+      
+      const resetResult = performSeasonalReset(user.elo, seasonId);
+      user.elo = resetResult.newElo;
+      user.seasonalEloStart = resetResult.seasonalEloStart;
+      user.seasonId = resetResult.seasonId;
+      user.rank = getRankName(user.elo);
+      user.placementMatchesPlayed = 0;
+      user.isPlacementActive = true;
+      
+      await storage.updateUser(user);
+      resetResults.push({
+        userId: user.userId,
+        username: user.username,
+        previousElo: userRow.elo || user.seasonalEloStart,
+        newElo: resetResult.newElo,
+        previousSeasonElo: resetResult.previousSeasonElo
+      });
+    }
+
+    res.json({
+      success: true,
+      data: {
+        seasonId,
+        processedCount: users.length,
+        results: resetResults.slice(0, 50) // Limit response size
+      }
+    });
   });
 
   app.get("/api/live-matches", async (req, res) => {

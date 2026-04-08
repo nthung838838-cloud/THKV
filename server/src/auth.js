@@ -58,7 +58,13 @@ export function createUser({ username, password, email = null, phone = null, aut
     isBanned: false,
     banReason: "",
     blockedUserIds: [],
-    mutedUserIds: []
+    mutedUserIds: [],
+    // Placement matches tracking
+    placementMatchesPlayed: 0,
+    isPlacementActive: true,
+    // Seasonal data
+    seasonalEloStart: 1000,
+    lastActiveAt: new Date().toISOString()
   };
 }
 
